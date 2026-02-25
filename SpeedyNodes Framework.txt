@@ -1,0 +1,467 @@
+#!/usr/bin/env bash
+# =============================================================================
+# SpeedyNodes Script Framework v2.0
+# Meta-generator: produces self-validating, atomic, 3-layer scripts
+# Run without arguments for interactive mode
+# =============================================================================
+set -euo pipefail
+
+# ── Constants ─────────────────────────────────────────────────────────────────
+readonly FRAMEWORK_VERSION="2.0"
+readonly REQUIRED_BASH_VERSION=4
+OUTPUT_DIR="${OUTPUT_DIR:-$HOME/speedynodes_scripts}"
+
+# ── Colors ────────────────────────────────────────────────────────────────────
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+BLUE='\033[0;34m'; CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
+
+info()    { echo -e "${BLUE}[INFO]${NC}  $*"; }
+ok()      { echo -e "${GREEN}[OK]${NC}    $*"; }
+warn()    { echo -e "${YELLOW}[WARN]${NC}  $*"; }
+error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+section() { echo -e "\n${BOLD}${CYAN}══ $* ══${NC}"; }
+
+# ── State ─────────────────────────────────────────────────────────────────────
+SCRIPT_NAME=""
+TASK_DESCRIPTION=""
+DRY_RUN=true
+DEPS=""
+NEEDS_ROLLBACK=true
+INTERACTIVE=false
+
+# ── Interactive mode ───────────────────────────────────────────────────────────
+interactive_mode() {
+    echo -e "\n${BOLD}${CYAN}╔══════════════════════════════════════════════╗${NC}"
+    echo -e "${BOLD}${CYAN}║     SpeedyNodes Framework v${FRAMEWORK_VERSION}             ║${NC}"
+    echo -e "${BOLD}${CYAN}╚══════════════════════════════════════════════╝${NC}\n"
+
+    # Script name
+    while [[ -z "$SCRIPT_NAME" ]]; do
+        read -rp "$(echo -e "${BOLD}Script name${NC} (e.g. polygon_backup): ")" SCRIPT_NAME
+        SCRIPT_NAME="${SCRIPT_NAME// /_}"  # Replace spaces with underscores
+    done
+
+    # Task description
+    while [[ -z "$TASK_DESCRIPTION" ]]; do
+        read -rp "$(echo -e "${BOLD}Task description${NC}: ")" TASK_DESCRIPTION
+    done
+
+    # Dependencies
+    read -rp "$(echo -e "${BOLD}System commands needed${NC} (comma-separated, or enter to skip): ")" DEPS
+
+    # Rollback
+    echo -e "\n${BOLD}Script type:${NC}"
+    echo "  1) Read-only  (no rollback needed)"
+    echo "  2) Modifies services / config / data  (rollback included)"
+    read -rp "Choice [1/2] (default 2): " type_choice
+    case "${type_choice:-2}" in
+        1) NEEDS_ROLLBACK=false ;;
+        *) NEEDS_ROLLBACK=true  ;;
+    esac
+
+    # Output dir
+    echo -e "\n${BOLD}Output directory${NC} (default: ${OUTPUT_DIR}):"
+    read -rp "> " custom_dir
+    [[ -n "$custom_dir" ]] && OUTPUT_DIR="$custom_dir"
+
+    # Preview or generate
+    echo -e "\n${BOLD}Action:${NC}"
+    echo "  1) Preview only (dry-run)"
+    echo "  2) Generate script file"
+    read -rp "Choice [1/2] (default 1): " action_choice
+    case "${action_choice:-1}" in
+        2) DRY_RUN=false ;;
+        *) DRY_RUN=true  ;;
+    esac
+
+    echo
+}
+
+# ── Argument parsing ───────────────────────────────────────────────────────────
+usage() {
+    echo -e "${BOLD}SpeedyNodes Framework v${FRAMEWORK_VERSION}${NC}"
+    echo
+    echo "Run without arguments for interactive mode."
+    echo
+    echo "Usage: $0 [OPTIONS]"
+    echo
+    echo "Options:"
+    echo "  --name         <name>          Script name"
+    echo "  --task         <description>   What the script should do"
+    echo "  --deps         <cmd,cmd,...>   Required system commands"
+    echo "  --no-rollback                  Skip rollback (read-only scripts)"
+    echo "  --output-dir   <path>          Output directory"
+    echo "  --execute                      Generate file (default: preview only)"
+    echo "  --help                         Show this help"
+}
+
+parse_args() {
+    if [[ $# -eq 0 ]]; then
+        INTERACTIVE=true
+        return
+    fi
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --name)        SCRIPT_NAME="$2";       shift 2 ;;
+            --task)        TASK_DESCRIPTION="$2";  shift 2 ;;
+            --deps)        DEPS="$2";              shift 2 ;;
+            --no-rollback) NEEDS_ROLLBACK=false;   shift   ;;
+            --output-dir)  OUTPUT_DIR="$2";        shift 2 ;;
+            --execute)     DRY_RUN=false;          shift   ;;
+            --help)        usage; exit 0 ;;
+            *) error "Unknown option: $1"; usage; exit 1 ;;
+        esac
+    done
+
+    [[ -z "$SCRIPT_NAME" ]]      && { error "--name is required";  exit 1; }
+    [[ -z "$TASK_DESCRIPTION" ]] && { error "--task is required";  exit 1; }
+}
+
+# ── Framework self-check ───────────────────────────────────────────────────────
+framework_selfcheck() {
+    section "Framework Self-Check"
+
+    local bash_major="${BASH_VERSINFO[0]}"
+    if (( bash_major < REQUIRED_BASH_VERSION )); then
+        error "Bash ${REQUIRED_BASH_VERSION}+ required (found ${BASH_VERSION})"
+        exit 1
+    fi
+    ok "Bash version: ${BASH_VERSION}"
+
+    if [[ ! -d "$OUTPUT_DIR" ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+            warn "[DRY-RUN] Would create: $OUTPUT_DIR"
+        else
+            mkdir -p "$OUTPUT_DIR"
+            ok "Created output dir: $OUTPUT_DIR"
+        fi
+    else
+        ok "Output dir: $OUTPUT_DIR"
+    fi
+
+    local out_path="${OUTPUT_DIR}/${SCRIPT_NAME}.sh"
+    [[ -f "$out_path" ]] && warn "Will overwrite: $out_path"
+
+    ok "Self-check passed"
+}
+
+# ── Environment fingerprint block ─────────────────────────────────────────────
+gen_env_fingerprint() {
+    cat <<'ENV_EOF'
+# ── Environment fingerprint ───────────────────────────────────────────────────
+env_fingerprint() {
+    echo
+    echo "[ENV] ── Environment Fingerprint ──────────────────────────────"
+    echo "[ENV] Timestamp : $(date -Iseconds)"
+    echo "[ENV] Hostname  : $(hostname)"
+    echo "[ENV] Kernel    : $(uname -r)"
+    echo "[ENV] User      : $(whoami)"
+    echo "[ENV] Disk /    : $(df -h / | awk 'NR==2 {print $4" free of "$2}')"
+    echo "[ENV] Uptime    : $(uptime -p 2>/dev/null || uptime)"
+    echo "[ENV] ────────────────────────────────────────────────────────"
+    echo
+}
+
+ENV_EOF
+}
+
+# ── Layer 1: Pre-flight ────────────────────────────────────────────────────────
+gen_preflight() {
+    local deps_array=()
+    IFS=',' read -ra deps_array <<< "${DEPS:-}"
+
+    cat <<'PREFLIGHT_EOF'
+# ── Layer 1: Pre-flight validation ────────────────────────────────────────────
+preflight() {
+    local errors=0
+
+PREFLIGHT_EOF
+
+    if [[ ${#deps_array[@]} -gt 0 && -n "${deps_array[0]}" ]]; then
+        echo "    # Check required commands"
+        for dep in "${deps_array[@]}"; do
+            [[ -z "$dep" ]] && continue
+            echo "    command -v '${dep}' &>/dev/null || { echo \"[PREFLIGHT] Missing: ${dep}\"; (( errors++ )); }"
+        done
+        echo
+    fi
+
+    cat <<'PREFLIGHT_BODY'
+    # Disk space check (minimum 5GB free)
+    local free_kb
+    free_kb=$(df / | awk 'NR==2 {print $4}')
+    if (( free_kb < 5242880 )); then
+        echo "[PREFLIGHT] WARNING: Less than 5GB free on / (${free_kb}KB available)"
+        (( errors++ ))
+    fi
+
+    # Root check
+    if [[ $EUID -eq 0 && "${ALLOW_ROOT:-false}" != "true" ]]; then
+        echo "[PREFLIGHT] WARNING: Running as root. Set ALLOW_ROOT=true to suppress."
+    fi
+
+    if (( errors > 0 )); then
+        echo "[PREFLIGHT] FAILED with ${errors} error(s). Aborting."
+        exit 1
+    fi
+
+    echo "[PREFLIGHT] All checks passed."
+}
+
+PREFLIGHT_BODY
+}
+
+# ── Layer 2: Simulation ────────────────────────────────────────────────────────
+gen_simulation() {
+    cat <<'SIMULATION_EOF'
+# ── Layer 2: Simulation (dry-run) ─────────────────────────────────────────────
+simulate() {
+    echo
+    echo "╔══════════════════════════════════════════════╗"
+    echo "║           DRY-RUN SIMULATION                 ║"
+    echo "║  Review carefully before setting DRY_RUN=false ║"
+    echo "╚══════════════════════════════════════════════╝"
+    echo
+    echo "[SIM] Script : ${0##*/}"
+    echo "[SIM] Task   : ${TASK_DESCRIPTION}"
+    echo "[SIM] Actions that WOULD be performed:"
+    echo
+    # TODO: Add one echo per action in main()
+    # echo "[SIM]   rsync -az --delete ${SRC}/ ${DST}/"
+    echo "[SIM]   (add simulation steps matching your main() logic)"
+    echo
+    echo "[SIM] No changes made. Set DRY_RUN=false to execute."
+}
+
+SIMULATION_EOF
+}
+
+# ── Layer 3: Rollback ──────────────────────────────────────────────────────────
+gen_atomic() {
+    if [[ "$NEEDS_ROLLBACK" == true ]]; then
+        cat <<'ATOMIC_EOF'
+# ── Layer 3: Atomic execution with rollback ───────────────────────────────────
+ROLLBACK_STACK=()
+
+push_rollback() {
+    # Register undo command BEFORE performing the action
+    ROLLBACK_STACK+=("$1")
+}
+
+rollback_all() {
+    local exit_code=$?
+    if (( ${#ROLLBACK_STACK[@]} > 0 )); then
+        echo
+        echo "[ROLLBACK] Error detected (exit ${exit_code}) - rolling back..."
+        for (( i=${#ROLLBACK_STACK[@]}-1; i>=0; i-- )); do
+            echo "[ROLLBACK] Undoing: ${ROLLBACK_STACK[$i]}"
+            eval "${ROLLBACK_STACK[$i]}" || echo "[ROLLBACK] WARNING: step failed"
+        done
+        echo "[ROLLBACK] Complete."
+    fi
+}
+trap 'rollback_all' ERR
+
+verify_result() {
+    # TODO: Add verification logic
+    # Examples:
+    #   systemctl is-active polygon-bor || { echo "[VERIFY] Service not running!"; exit 1; }
+    #   [[ -f /data/chaindata/CURRENT ]] || { echo "[VERIFY] Chaindata missing!"; exit 1; }
+    echo "[VERIFY] Add verification logic here."
+}
+
+# Feature #7: Atomic service restart
+# Usage: service_restart "polygon-bor" "your-change-command"
+service_restart() {
+    local service="$1"
+    local change_cmd="${2:-}"
+    local timeout="${3:-60}"
+
+    # Register rollback before stopping
+    push_rollback "systemctl start '${service}'"
+
+    echo "[SERVICE] Stopping ${service}..."
+    systemctl stop "${service}"
+
+    # Wait for clean shutdown
+    local deadline=$(( $(date +%s) + 30 ))
+    while systemctl is-active "${service}" &>/dev/null; do
+        (( $(date +%s) > deadline )) && { echo "[SERVICE] Timeout waiting for stop"; exit 1; }
+        sleep 2
+    done
+    echo "[SERVICE] ${service} stopped cleanly."
+
+    # Perform the change
+    [[ -n "$change_cmd" ]] && eval "$change_cmd"
+
+    echo "[SERVICE] Starting ${service}..."
+    systemctl start "${service}"
+
+    # Wait for active
+    deadline=$(( $(date +%s) + timeout ))
+    while ! systemctl is-active "${service}" &>/dev/null; do
+        (( $(date +%s) > deadline )) && { echo "[SERVICE] Timeout waiting for start"; exit 1; }
+        sleep 2
+    done
+    echo "[SERVICE] ${service} is active."
+}
+
+ATOMIC_EOF
+    else
+        cat <<'NO_ROLLBACK_EOF'
+# ── Layer 3: Error trap (read-only) ───────────────────────────────────────────
+on_error() {
+    echo "[ERROR] Failed at line ${BASH_LINENO[0]} with exit code $?"
+    exit 1
+}
+trap 'on_error' ERR
+
+NO_ROLLBACK_EOF
+    fi
+}
+
+# ── Main stub ─────────────────────────────────────────────────────────────────
+gen_main() {
+    cat <<MAIN_EOF
+# ── Main logic ────────────────────────────────────────────────────────────────
+main() {
+    # TODO: Implement - ${TASK_DESCRIPTION}
+    #
+    # Atomic operation pattern:
+    #   push_rollback "undo-command"   # register undo BEFORE the action
+    #   perform-action                 # do the thing
+    #
+    # Example:
+    #   push_rollback "systemctl start polygon-bor"
+    #   systemctl stop polygon-bor
+    #   # ... swap binary ...
+    #   systemctl start polygon-bor
+    #   # rollback is auto-popped on success - no need to remove it
+
+    echo "[MAIN] Implement your logic for: ${TASK_DESCRIPTION}"
+}
+
+MAIN_EOF
+}
+
+# ── Entrypoint ─────────────────────────────────────────────────────────────────
+gen_entrypoint() {
+    cat <<'ENTRY_EOF'
+# ── Entrypoint ────────────────────────────────────────────────────────────────
+env_fingerprint
+preflight
+
+if [[ "${DRY_RUN}" == true ]]; then
+    simulate
+    exit 0
+fi
+
+main
+
+ENTRY_EOF
+
+    if [[ "$NEEDS_ROLLBACK" == true ]]; then
+        echo 'verify_result'
+    fi
+    echo 'echo "[DONE] Completed successfully."'
+}
+
+# ── Header ────────────────────────────────────────────────────────────────────
+gen_header() {
+    cat <<HEADER_EOF
+#!/usr/bin/env bash
+# =============================================================================
+# Script  : ${SCRIPT_NAME}.sh
+# Task    : ${TASK_DESCRIPTION}
+# Generated: $(date -Iseconds) by SpeedyNodes Framework v${FRAMEWORK_VERSION}
+# Standard: set -euo pipefail | env fingerprint | dry-run default | rollback | no file logging
+# =============================================================================
+set -euo pipefail
+
+# ── Configuration ─────────────────────────────────────────────────────────────
+DRY_RUN=true          # Set to false to execute for real
+TASK_DESCRIPTION="${TASK_DESCRIPTION}"
+# SOURCE=""
+# DESTINATION=""
+
+HEADER_EOF
+}
+
+# ── Assemble and write ─────────────────────────────────────────────────────────
+generate_script() {
+    section "Generating: ${SCRIPT_NAME}.sh"
+
+    local out_path="${OUTPUT_DIR}/${SCRIPT_NAME}.sh"
+    local tmp_path
+    tmp_path=$(mktemp)
+
+    {
+        gen_header
+        gen_env_fingerprint
+        gen_preflight
+        gen_simulation
+        gen_atomic
+        gen_main
+        gen_entrypoint
+    } > "$tmp_path"
+
+    if [[ "$DRY_RUN" == true ]]; then
+        warn "[DRY-RUN] Would write: ${out_path}"
+        echo
+        info "Preview:"
+        echo "────────────────────────────────────────────────────────────────"
+        cat "$tmp_path"
+        echo "────────────────────────────────────────────────────────────────"
+        info "Set action to 'Generate' to write the file."
+    else
+        mv "$tmp_path" "${out_path}"
+        chmod +x "${out_path}"
+        ok "Generated: ${out_path}"
+        echo
+        info "Next steps:"
+        echo "  1. Edit ${out_path}  - fill in TODO sections"
+        echo "  2. Syntax:   bash -n ${out_path}"
+        echo "  3. Dry-run:  ${out_path}               (DRY_RUN=true by default)"
+        echo "  4. Execute:  DRY_RUN=false ${out_path}"
+    fi
+
+    rm -f "$tmp_path"
+}
+
+# ── Syntax validation ──────────────────────────────────────────────────────────
+validate_generated() {
+    [[ "$DRY_RUN" == true ]] && return 0
+    section "Syntax Validation"
+    local out_path="${OUTPUT_DIR}/${SCRIPT_NAME}.sh"
+    if bash -n "$out_path"; then
+        ok "Syntax check passed"
+    else
+        error "Syntax check FAILED: ${out_path}"
+        exit 1
+    fi
+}
+
+# ── Summary ───────────────────────────────────────────────────────────────────
+print_summary() {
+    section "Summary"
+    echo -e "  Script    : ${BOLD}${SCRIPT_NAME}.sh${NC}"
+    echo -e "  Task      : ${TASK_DESCRIPTION}"
+    echo -e "  Deps      : ${DEPS:-none}"
+    echo -e "  Rollback  : ${NEEDS_ROLLBACK}"
+    echo -e "  Output    : ${OUTPUT_DIR}"
+    echo
+    if [[ "$DRY_RUN" == true ]]; then
+        warn "Preview only - no files written."
+    else
+        ok "Script generated and syntax-validated."
+    fi
+}
+
+# ── Run ───────────────────────────────────────────────────────────────────────
+parse_args "$@"
+[[ "$INTERACTIVE" == true ]] && interactive_mode
+framework_selfcheck
+generate_script
+validate_generated
+print_summary
